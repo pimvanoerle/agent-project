@@ -1,4 +1,4 @@
-# duvo-project — spec
+# agent-project — spec
 
 Living document. Update whenever scope, stack, contract, or status changes.
 
