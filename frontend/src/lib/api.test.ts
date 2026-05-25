@@ -6,6 +6,7 @@ function makeHandlers() {
     onSession: vi.fn(),
     onText: vi.fn(),
     onToolUse: vi.fn(),
+    onFileWritten: vi.fn(),
     onResult: vi.fn(),
     onError: vi.fn(),
   }
@@ -41,6 +42,19 @@ describe('dispatch', () => {
     expect(h.onToolUse).toHaveBeenCalledExactlyOnceWith('Bash')
   })
 
+  it('routes file_written event to onFileWritten', () => {
+    const h = makeHandlers()
+    const file = { name: 'ai-news.csv', size: 4096, url: '/api/files/ai-news.csv' }
+    dispatch('file_written', JSON.stringify(file), h)
+    expect(h.onFileWritten).toHaveBeenCalledExactlyOnceWith(file)
+  })
+
+  it('ignores file_written with missing fields', () => {
+    const h = makeHandlers()
+    dispatch('file_written', JSON.stringify({ name: 'x' }), h)
+    expect(h.onFileWritten).not.toHaveBeenCalled()
+  })
+
   it('routes result event to onResult', () => {
     const h = makeHandlers()
     dispatch('result', JSON.stringify({ subtype: 'success' }), h)
@@ -60,6 +74,7 @@ describe('dispatch', () => {
     expect(h.onText).not.toHaveBeenCalled()
     expect(h.onResult).not.toHaveBeenCalled()
     expect(h.onError).not.toHaveBeenCalled()
+    expect(h.onFileWritten).not.toHaveBeenCalled()
   })
 
   it('swallows malformed JSON without throwing', () => {
@@ -70,7 +85,7 @@ describe('dispatch', () => {
 })
 
 describe('mockStream', () => {
-  it('emits session, tool use, text chunks, then result', async () => {
+  it('emits session, tool use, text chunks, file, then result', async () => {
     const handlers = makeHandlers()
     await mockStream({
       text: 'hello',
@@ -81,10 +96,14 @@ describe('mockStream', () => {
 
     expect(handlers.onSession).toHaveBeenCalledTimes(1)
     expect(handlers.onSession.mock.calls[0][0]).toMatch(/^mock-session-/)
-    expect(handlers.onToolUse).toHaveBeenCalledWith('Read')
-    expect(handlers.onText.mock.calls.length).toBeGreaterThan(0)
+    expect(handlers.onToolUse).toHaveBeenCalledWith('WebSearch')
     const combined = handlers.onText.mock.calls.map((c: unknown[]) => c[0] as string).join('')
     expect(combined).toContain('hello')
+    expect(handlers.onFileWritten).toHaveBeenCalledTimes(1)
+    expect(handlers.onFileWritten.mock.calls[0][0]).toMatchObject({
+      name: 'mock-results.csv',
+      url: '/api/files/mock-results.csv',
+    })
     expect(handlers.onResult).toHaveBeenCalledTimes(1)
     expect(handlers.onError).not.toHaveBeenCalled()
   })

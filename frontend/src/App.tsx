@@ -50,6 +50,11 @@ function App() {
               ...m,
               content: m.content + `\n\n_used ${name}_\n\n`,
             })),
+          onFileWritten: (file) =>
+            patchAssistant(assistantId, (m) => {
+              const others = (m.files ?? []).filter((f) => f.url !== file.url)
+              return { ...m, files: [...others, file] }
+            }),
           onResult: () => {
             patchAssistant(assistantId, (m) => ({ ...m, status: 'done' }))
             setIsStreaming(false)

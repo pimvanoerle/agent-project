@@ -1,9 +1,11 @@
 import { fetchEventSource } from '@microsoft/fetch-event-source'
+import type { FileRef } from '../types'
 
 export interface ChatStreamHandlers {
   onSession: (sessionId: string) => void
   onText: (text: string) => void
   onToolUse: (toolName: string) => void
+  onFileWritten: (file: FileRef) => void
   onResult: () => void
   onError: (message: string) => void
 }
@@ -15,7 +17,10 @@ export interface StreamChatOptions {
   handlers: ChatStreamHandlers
 }
 
-const API_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:3001/api/chat'
+// Origin-relative on purpose: in dev, Vite proxies /api to the backend.
+// In any same-origin deploy this also works as-is. If/when frontend and
+// backend split across origins, add an env-driven base URL then.
+const API_URL = '/api/chat'
 const MOCK = import.meta.env.VITE_MOCK === '1'
 
 export async function streamChat(opts: StreamChatOptions): Promise<void> {
@@ -53,7 +58,8 @@ async function liveStream({
 }
 
 // Routes a single SSE event from the backend (which forwards SDKMessages
-// verbatim) into the right handler callback. Exported for tests.
+// verbatim, plus our own file_written) into the right handler callback.
+// Exported for tests.
 export function dispatch(event: string, data: string, h: ChatStreamHandlers) {
   if (event === 'done') return
   let parsed: unknown
@@ -80,6 +86,13 @@ export function dispatch(event: string, data: string, h: ChatStreamHandlers) {
     }
     return
   }
+  if (event === 'file_written') {
+    const { name, size, url } = msg as { name?: string; size?: number; url?: string }
+    if (typeof name === 'string' && typeof url === 'string' && typeof size === 'number') {
+      h.onFileWritten({ name, size, url })
+    }
+    return
+  }
   if (event === 'result') {
     h.onResult()
     return
@@ -103,7 +116,7 @@ export async function mockStream({
 
   await delay(80)
   if (signal.aborted) return
-  handlers.onToolUse('Read')
+  handlers.onToolUse('WebSearch')
 
   const chunks = [
     `You asked: **${text}**\n\n`,
@@ -116,6 +129,13 @@ export async function mockStream({
     await delay(60)
     handlers.onText(chunk)
   }
+
+  handlers.onFileWritten({
+    name: 'mock-results.csv',
+    size: 1234,
+    url: '/api/files/mock-results.csv',
+  })
+
   handlers.onResult()
 }
 
