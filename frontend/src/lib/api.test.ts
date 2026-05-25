@@ -1,43 +1,107 @@
 import { describe, it, expect, vi } from 'vitest'
-import { mockStream } from './api'
-import type { Message } from '../types'
+import { dispatch, mockStream } from './api'
 
-const baseOpts = (overrides: Partial<Parameters<typeof mockStream>[0]> = {}) => {
-  const history: Message[] = []
+function makeHandlers() {
   return {
-    prompt: 'hello',
-    history,
-    signal: new AbortController().signal,
-    onToken: vi.fn(),
-    onDone: vi.fn(),
+    onSession: vi.fn(),
+    onText: vi.fn(),
+    onToolUse: vi.fn(),
+    onResult: vi.fn(),
     onError: vi.fn(),
-    ...overrides,
   }
 }
 
-describe('mockStream', () => {
-  it('streams tokens then calls onDone', async () => {
-    const opts = baseOpts()
-    await mockStream(opts)
-
-    expect(opts.onToken).toHaveBeenCalled()
-    expect(opts.onDone).toHaveBeenCalledTimes(1)
-    expect(opts.onError).not.toHaveBeenCalled()
-
-    const tokenMock = opts.onToken as ReturnType<typeof vi.fn>
-    const combined = tokenMock.mock.calls.map((c: unknown[]) => c[0]).join('')
-    expect(combined).toContain('hello')
+describe('dispatch', () => {
+  it('routes system event session_id to onSession', () => {
+    const h = makeHandlers()
+    dispatch('system', JSON.stringify({ subtype: 'init', session_id: 'abc-123' }), h)
+    expect(h.onSession).toHaveBeenCalledExactlyOnceWith('abc-123')
   })
 
-  it('stops emitting tokens when aborted', async () => {
-    const controller = new AbortController()
-    const opts = baseOpts({ signal: controller.signal })
+  it('ignores system event without a session_id', () => {
+    const h = makeHandlers()
+    dispatch('system', JSON.stringify({ subtype: 'init' }), h)
+    expect(h.onSession).not.toHaveBeenCalled()
+  })
 
-    const promise = mockStream(opts)
-    // Abort almost immediately, before the first 40ms delay completes.
+  it('walks assistant content: text -> onText, tool_use -> onToolUse, in order', () => {
+    const h = makeHandlers()
+    const msg = {
+      message: {
+        content: [
+          { type: 'text', text: 'hello ' },
+          { type: 'tool_use', name: 'Bash', input: { command: 'ls' } },
+          { type: 'text', text: 'world' },
+        ],
+      },
+    }
+    dispatch('assistant', JSON.stringify(msg), h)
+    expect(h.onText).toHaveBeenNthCalledWith(1, 'hello ')
+    expect(h.onText).toHaveBeenNthCalledWith(2, 'world')
+    expect(h.onToolUse).toHaveBeenCalledExactlyOnceWith('Bash')
+  })
+
+  it('routes result event to onResult', () => {
+    const h = makeHandlers()
+    dispatch('result', JSON.stringify({ subtype: 'success' }), h)
+    expect(h.onResult).toHaveBeenCalledTimes(1)
+  })
+
+  it('routes error event to onError with the server message', () => {
+    const h = makeHandlers()
+    dispatch('error', JSON.stringify({ message: 'boom' }), h)
+    expect(h.onError).toHaveBeenCalledExactlyOnceWith('boom')
+  })
+
+  it('done event is a no-op', () => {
+    const h = makeHandlers()
+    dispatch('done', '{}', h)
+    expect(h.onSession).not.toHaveBeenCalled()
+    expect(h.onText).not.toHaveBeenCalled()
+    expect(h.onResult).not.toHaveBeenCalled()
+    expect(h.onError).not.toHaveBeenCalled()
+  })
+
+  it('swallows malformed JSON without throwing', () => {
+    const h = makeHandlers()
+    expect(() => dispatch('assistant', 'not json', h)).not.toThrow()
+    expect(h.onText).not.toHaveBeenCalled()
+  })
+})
+
+describe('mockStream', () => {
+  it('emits session, tool use, text chunks, then result', async () => {
+    const handlers = makeHandlers()
+    await mockStream({
+      text: 'hello',
+      sessionId: null,
+      signal: new AbortController().signal,
+      handlers,
+    })
+
+    expect(handlers.onSession).toHaveBeenCalledTimes(1)
+    expect(handlers.onSession.mock.calls[0][0]).toMatch(/^mock-session-/)
+    expect(handlers.onToolUse).toHaveBeenCalledWith('Read')
+    expect(handlers.onText.mock.calls.length).toBeGreaterThan(0)
+    const combined = handlers.onText.mock.calls.map((c: unknown[]) => c[0] as string).join('')
+    expect(combined).toContain('hello')
+    expect(handlers.onResult).toHaveBeenCalledTimes(1)
+    expect(handlers.onError).not.toHaveBeenCalled()
+  })
+
+  it('stops emitting when aborted', async () => {
+    const controller = new AbortController()
+    const handlers = makeHandlers()
+
+    const promise = mockStream({
+      text: 'hello',
+      sessionId: null,
+      signal: controller.signal,
+      handlers,
+    })
     controller.abort()
     await promise
 
-    expect(opts.onDone).not.toHaveBeenCalled()
+    expect(handlers.onResult).not.toHaveBeenCalled()
   })
 })
