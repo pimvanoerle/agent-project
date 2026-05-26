@@ -9,6 +9,7 @@ function makeHandlers() {
     onFileWritten: vi.fn(),
     onResult: vi.fn(),
     onError: vi.fn(),
+    onRawEvent: vi.fn(),
   }
 }
 
@@ -90,6 +91,7 @@ describe('mockStream', () => {
     await mockStream({
       text: 'hello',
       sessionId: null,
+      enabledMcpServers: [],
       signal: new AbortController().signal,
       handlers,
     })
@@ -108,6 +110,23 @@ describe('mockStream', () => {
     expect(handlers.onError).not.toHaveBeenCalled()
   })
 
+  it('also drives onRawEvent for every emitted event so the monitor sees activity', async () => {
+    const handlers = makeHandlers()
+    await mockStream({
+      text: 'hi',
+      sessionId: null,
+      enabledMcpServers: [],
+      signal: new AbortController().signal,
+      handlers,
+    })
+    const eventNames = handlers.onRawEvent.mock.calls.map((c: unknown[]) => c[0] as string)
+    expect(eventNames).toContain('session_info')
+    expect(eventNames).toContain('system')
+    expect(eventNames).toContain('assistant')
+    expect(eventNames).toContain('file_written')
+    expect(eventNames).toContain('result')
+  })
+
   it('stops emitting when aborted', async () => {
     const controller = new AbortController()
     const handlers = makeHandlers()
@@ -115,6 +134,7 @@ describe('mockStream', () => {
     const promise = mockStream({
       text: 'hello',
       sessionId: null,
+      enabledMcpServers: [],
       signal: controller.signal,
       handlers,
     })

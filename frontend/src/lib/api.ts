@@ -8,11 +8,16 @@ export interface ChatStreamHandlers {
   onFileWritten: (file: FileRef) => void
   onResult: () => void
   onError: (message: string) => void
+  // Raw passthrough: called for every SSE event before chat routing.
+  // The monitor panel uses this to log everything without opening a
+  // second connection.
+  onRawEvent?: (name: string, data: string) => void
 }
 
 export interface StreamChatOptions {
   text: string
   sessionId: string | null
+  enabledMcpServers: string[]
   signal: AbortSignal
   handlers: ChatStreamHandlers
 }
@@ -31,6 +36,7 @@ export async function streamChat(opts: StreamChatOptions): Promise<void> {
 async function liveStream({
   text,
   sessionId,
+  enabledMcpServers,
   signal,
   handlers,
 }: StreamChatOptions): Promise<void> {
@@ -38,13 +44,18 @@ async function liveStream({
     await fetchEventSource(API_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, sessionId: sessionId ?? undefined }),
+      body: JSON.stringify({
+        text,
+        sessionId: sessionId ?? undefined,
+        enabledMcpServers,
+      }),
       signal,
       openWhenHidden: true,
       async onopen(response) {
         if (!response.ok) throw new Error(`Server returned ${response.status}`)
       },
       onmessage(ev) {
+        handlers.onRawEvent?.(ev.event, ev.data)
         dispatch(ev.event, ev.data, handlers)
       },
       onerror(err) {
@@ -104,18 +115,36 @@ export function dispatch(event: string, data: string, h: ChatStreamHandlers) {
 }
 
 // Mock that drives the same handler callbacks; lets the UI be developed
-// without the backend. Enabled with VITE_MOCK=1.
+// without the backend. Enabled with VITE_MOCK=1. Also emits realistic
+// raw events so the monitor panel shows something useful.
 export async function mockStream({
   text,
   signal,
   handlers,
 }: StreamChatOptions): Promise<void> {
+  const sid = 'mock-session-' + Date.now()
+  const raw = (name: string, data: unknown) =>
+    handlers.onRawEvent?.(name, JSON.stringify(data))
+
+  raw('session_info', {
+    model: 'claude-sonnet-4-6 (mock)',
+    cwd: '/tmp/agent-sandbox',
+    activeMcpServers: [],
+    allowedTools: ['Read', 'Write', 'WebSearch'],
+  })
+
   await delay(50)
   if (signal.aborted) return
-  handlers.onSession('mock-session-' + Date.now())
+  raw('system', { type: 'system', subtype: 'init', session_id: sid, model: 'mock' })
+  handlers.onSession(sid)
 
   await delay(80)
   if (signal.aborted) return
+  raw('assistant', {
+    message: {
+      content: [{ type: 'tool_use', name: 'WebSearch', input: { query: text } }],
+    },
+  })
   handlers.onToolUse('WebSearch')
 
   const chunks = [
@@ -124,18 +153,28 @@ export async function mockStream({
     '- one\n- two\n- three\n\n',
     '```ts\nconsole.log("hello")\n```',
   ]
+  const combined = chunks.join('')
   for (const chunk of chunks) {
     if (signal.aborted) return
     await delay(60)
     handlers.onText(chunk)
   }
-
-  handlers.onFileWritten({
-    name: 'mock-results.csv',
-    size: 1234,
-    url: '/api/files/mock-results.csv',
+  raw('assistant', {
+    message: { content: [{ type: 'text', text: combined }] },
   })
 
+  const file = { name: 'mock-results.csv', size: 1234, url: '/api/files/mock-results.csv' }
+  raw('file_written', file)
+  handlers.onFileWritten(file)
+
+  raw('result', {
+    subtype: 'success',
+    is_error: false,
+    num_turns: 1,
+    total_cost_usd: 0.0001,
+    duration_ms: 250,
+    usage: { input_tokens: 12, output_tokens: 34 },
+  })
   handlers.onResult()
 }
 
