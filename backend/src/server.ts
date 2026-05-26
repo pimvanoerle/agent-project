@@ -6,8 +6,10 @@ import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import { streamSSE } from 'hono/streaming'
 import { query, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
+import { MCP_REGISTRY, isAvailable, type McpServerEntry } from './mcp-registry.js'
 
 const PORT = 3001
+const MODEL = 'claude-sonnet-4-6'
 const SANDBOX_CWD = '/tmp/agent-sandbox'
 
 if (!process.env.ANTHROPIC_API_KEY) {
@@ -22,6 +24,37 @@ mkdirSync(SANDBOX_CWD, { recursive: true })
 interface ChatRequest {
   sessionId?: string
   text: string
+  enabledMcpServers?: string[]
+}
+
+const BASE_ALLOWED_TOOLS = [
+  'Read',
+  'Write',
+  'Edit',
+  'Glob',
+  'Grep',
+  'WebSearch',
+  'WebFetch',
+  'Bash(ls *)',
+  'Bash(cat *)',
+]
+
+function resolveActiveMcp(requested: string[] | undefined): Array<{
+  id: string
+  entry: McpServerEntry
+}> {
+  if (!Array.isArray(requested)) return []
+  const out: Array<{ id: string; entry: McpServerEntry }> = []
+  const seen = new Set<string>()
+  for (const id of requested) {
+    if (typeof id !== 'string' || seen.has(id)) continue
+    seen.add(id)
+    const entry = (MCP_REGISTRY as Record<string, McpServerEntry>)[id]
+    if (!entry) continue
+    if (!isAvailable(id).ok) continue
+    out.push({ id, entry })
+  }
+  return out
 }
 
 // Snapshot of filename -> mtimeMs for the sandbox. Used to detect files
@@ -71,6 +104,20 @@ app.use(
   }),
 )
 
+app.get('/api/mcp/servers', (c) => {
+  const list = Object.entries(MCP_REGISTRY).map(([id, entry]) => {
+    const av = isAvailable(id)
+    return {
+      id,
+      label: entry.label,
+      description: entry.description,
+      available: av.ok,
+      ...(av.ok ? {} : { reason: av.reason }),
+    }
+  })
+  return c.json(list)
+})
+
 app.post('/api/chat', async (c) => {
   let body: ChatRequest
   try {
@@ -82,7 +129,24 @@ app.post('/api/chat', async (c) => {
     return c.json({ error: "Missing 'text'" }, 400)
   }
 
+  const activeMcp = resolveActiveMcp(body.enabledMcpServers)
+  const mcpServers = Object.fromEntries(activeMcp.map(({ id, entry }) => [id, entry.config]))
+  const allowedTools = [
+    ...BASE_ALLOWED_TOOLS,
+    ...activeMcp.map(({ id }) => `mcp__${id}__*`),
+  ]
+
   return streamSSE(c, async (stream) => {
+    await stream.writeSSE({
+      event: 'session_info',
+      data: JSON.stringify({
+        model: MODEL,
+        cwd: SANDBOX_CWD,
+        activeMcpServers: activeMcp.map((m) => m.id),
+        allowedTools,
+      }),
+    })
+
     let lastSnap = snapshotDir(SANDBOX_CWD)
     const emittedMtime = new Map<string, number>()
 
@@ -122,31 +186,14 @@ app.post('/api/chat', async (c) => {
       for await (const msg of query({
         prompt: userMessages(),
         options: {
-          model: 'claude-sonnet-4-6',
+          model: MODEL,
           cwd: SANDBOX_CWD,
           settingSources: [],
           permissionMode: 'bypassPermissions',
           systemPrompt: SYSTEM_PROMPT,
-          allowedTools: [
-            'Read',
-            'Write',
-            'Edit',
-            'Glob',
-            'Grep',
-            'WebSearch',
-            'WebFetch',
-            'Bash(ls *)',
-            'Bash(cat *)',
-          ],
+          allowedTools,
           disallowedTools: ['Bash(rm *)', 'Bash(curl *)'],
-          // mcpServers: future home for MCP integrations. Shape for Tavily:
-          //   mcpServers: {
-          //     tavily: {
-          //       command: 'npx',
-          //       args: ['-y', 'tavily-mcp@latest'],
-          //       env: { TAVILY_API_KEY: process.env.TAVILY_API_KEY ?? '' },
-          //     },
-          //   },
+          mcpServers,
           maxTurns: 20,
           ...(body.sessionId ? { resume: body.sessionId } : {}),
         },
